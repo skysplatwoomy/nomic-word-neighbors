@@ -8,6 +8,7 @@ from word_neighbors.index import (
     IndexPaths,
     build_index,
     load_index,
+    prepare_words,
 )
 from word_neighbors.vocabulary import write_vocabulary
 
@@ -95,3 +96,36 @@ def test_load_rejects_changed_vocabulary(tmp_path):
 
     with pytest.raises(RuntimeError, match="does not match"):
         load_index(paths)
+
+
+def test_completed_index_can_be_extended_without_reembedding_prefix(tmp_path):
+    paths = IndexPaths(tmp_path)
+    initial_words = ["a", "b"]
+    write_vocabulary(paths.vocabulary, initial_words)
+    build_index(
+        paths=paths,
+        words=initial_words,
+        embedder=RecordingEmbedder(),
+        batch_size=2,
+    )
+    original_matrix = np.load(paths.embeddings).copy()
+
+    expanded_words = prepare_words(
+        paths,
+        4,
+        lambda _: ["a", "b", "c", "d"],
+    )
+    extension = RecordingEmbedder()
+    metadata = build_index(
+        paths=paths,
+        words=expanded_words,
+        embedder=extension,
+        batch_size=2,
+    )
+
+    assert extension.texts == [TASK_PREFIX + "c", TASK_PREFIX + "d"]
+    assert metadata["word_count"] == 4
+    assert not paths.partial_vocabulary.exists()
+    loaded_words, expanded_matrix, _ = load_index(paths)
+    assert loaded_words == ["a", "b", "c", "d"]
+    np.testing.assert_allclose(expanded_matrix[:2], original_matrix)

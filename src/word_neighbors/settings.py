@@ -19,7 +19,8 @@ class Settings:
 def validate_settings(settings: Settings) -> None:
     if settings.vocabulary_mode not in VOCABULARY_MODES:
         raise ValueError(
-            "vocabulary_mode must be 50k, 100k, or 300k"
+            "vocabulary_mode must be one of: "
+            + ", ".join(VOCABULARY_MODES)
         )
     if settings.top_k <= 0:
         raise ValueError("top_k must be positive")

@@ -28,6 +28,10 @@ class IndexPaths:
         return self.data_dir / "vocabulary.txt"
 
     @property
+    def partial_vocabulary(self) -> Path:
+        return self.data_dir / "vocabulary.partial.txt"
+
+    @property
     def embeddings(self) -> Path:
         return self.data_dir / "embeddings.npy"
 
@@ -81,7 +85,13 @@ def create_metadata(
         "dtype": "float32",
         "vocabulary_sha256": vocabulary_sha256,
         "vocabulary_source": (
-            "wordfreq English large wordlist, then english-words Web2 fallback"
+            "ordered sources as needed: wordfreq English large, "
+            "english-words Web2, english-words GCIDE, and Kaikki English "
+            "Wiktionary headwords/forms"
+        ),
+        "kaikki_source_url": (
+            "https://kaikki.org/dictionary/English/"
+            "kaikki.org-dictionary-English.jsonl.gz"
         ),
         "wordfreq_version": version("wordfreq"),
         "english_words_version": version("english-words"),
@@ -131,6 +141,7 @@ def _validate_matrix_shape(
 def remove_index_files(paths: IndexPaths) -> None:
     for path in (
         paths.vocabulary,
+        paths.partial_vocabulary,
         paths.embeddings,
         paths.partial_embeddings,
         paths.metadata,
@@ -144,13 +155,39 @@ def prepare_words(
     word_count: int,
     vocabulary_factory: Callable[[int], list[str]],
 ) -> list[str]:
-    if paths.vocabulary.exists():
-        words = read_vocabulary(paths.vocabulary)
+    if paths.partial_vocabulary.exists():
+        words = read_vocabulary(paths.partial_vocabulary)
         if len(words) != word_count:
             raise RuntimeError(
-                f"Existing vocabulary has {len(words):,} words, but "
-                f"{word_count:,} were requested. Rebuild with --force."
+                f"Partial vocabulary has {len(words):,} words, but "
+                f"{word_count:,} were requested. Resume with the same "
+                "size or rebuild with --force."
             )
+        return words
+
+    if paths.vocabulary.exists():
+        existing_words = read_vocabulary(paths.vocabulary)
+        if len(existing_words) == word_count:
+            return existing_words
+        if len(existing_words) > word_count:
+            raise RuntimeError(
+                f"Existing vocabulary has {len(existing_words):,} words, but "
+                f"only {word_count:,} were requested. Keep the larger index "
+                "or rebuild with --force."
+            )
+        if not (paths.embeddings.exists() and paths.metadata.exists()):
+            raise RuntimeError(
+                "An incomplete index cannot be resized. Resume with the "
+                "same size or rebuild with --force."
+            )
+
+        words = vocabulary_factory(word_count)
+        if words[: len(existing_words)] != existing_words:
+            raise RuntimeError(
+                "The expanded vocabulary is not compatible with the existing "
+                "index prefix; rebuilding with --force is required."
+            )
+        write_vocabulary(paths.partial_vocabulary, words)
         return words
 
     words = vocabulary_factory(word_count)
@@ -170,20 +207,18 @@ def build_index(
         raise ValueError("batch_size must be positive")
     if not words:
         raise ValueError("words must not be empty")
-    if read_vocabulary(paths.vocabulary) != words:
-        raise RuntimeError("The supplied words do not match vocabulary.txt.")
+    active_vocabulary = (
+        paths.partial_vocabulary
+        if paths.partial_vocabulary.exists()
+        else paths.vocabulary
+    )
+    if read_vocabulary(active_vocabulary) != words:
+        raise RuntimeError(
+            f"The supplied words do not match {active_vocabulary.name}."
+        )
 
     word_count = len(words)
-    vocabulary_hash = file_sha256(paths.vocabulary)
-
-    if paths.embeddings.exists() and paths.metadata.exists():
-        metadata = load_index_metadata(paths)
-        if int(metadata["word_count"]) == word_count:
-            return metadata
-        raise RuntimeError(
-            "A completed index with a different size already exists. "
-            "Rebuild with --force."
-        )
+    vocabulary_hash = file_sha256(active_vocabulary)
 
     paths.data_dir.mkdir(parents=True, exist_ok=True)
     matrix: np.memmap | None = None
@@ -206,6 +241,52 @@ def build_index(
             mode="r+",
         )
         _validate_matrix_shape(matrix, word_count, dimensions)
+    elif paths.embeddings.exists() or paths.metadata.exists():
+        if not (paths.embeddings.exists() and paths.metadata.exists()):
+            raise RuntimeError(
+                "Completed index files are incomplete. Rebuild with --force."
+            )
+        metadata = load_index_metadata(paths)
+        existing_count = int(metadata["word_count"])
+        if existing_count == word_count:
+            if paths.partial_vocabulary.exists():
+                raise RuntimeError(
+                    "Unexpected partial vocabulary beside a completed index."
+                )
+            return metadata
+        if (
+            existing_count > word_count
+            or not paths.partial_vocabulary.exists()
+        ):
+            raise RuntimeError(
+                "A completed index with a different size already exists. "
+                "Use a larger --words value to extend it or --force to rebuild."
+            )
+
+        dimensions = int(metadata["dimensions"])
+        existing_matrix = np.load(paths.embeddings, mmap_mode="r")
+        _validate_matrix_shape(existing_matrix, existing_count, dimensions)
+        matrix = np.lib.format.open_memmap(
+            paths.partial_embeddings,
+            mode="w+",
+            dtype=np.float32,
+            shape=(word_count, dimensions),
+        )
+        copy_batch = 16_384
+        for start in range(0, existing_count, copy_batch):
+            end = min(start + copy_batch, existing_count)
+            matrix[start:end] = existing_matrix[start:end]
+        matrix.flush()
+        del existing_matrix
+        completed = existing_count
+        progress = create_metadata(
+            word_count=word_count,
+            dimensions=dimensions,
+            completed=completed,
+            vocabulary_sha256=vocabulary_hash,
+            status="building",
+        )
+        atomic_write_json(paths.progress, progress)
 
     starting_completed = completed
     started = time.monotonic()
@@ -271,6 +352,8 @@ def build_index(
         status="complete",
     )
     os.replace(paths.partial_embeddings, paths.embeddings)
+    if paths.partial_vocabulary.exists():
+        os.replace(paths.partial_vocabulary, paths.vocabulary)
     atomic_write_json(paths.metadata, metadata)
     paths.progress.unlink(missing_ok=True)
     return metadata
