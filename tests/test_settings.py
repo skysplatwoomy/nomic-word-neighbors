@@ -8,7 +8,7 @@ from word_neighbors.settings import Settings, load_settings, save_settings
 def test_missing_settings_uses_defaults(tmp_path):
     assert load_settings(tmp_path / "settings.json") == Settings(
         vocabulary_mode="100k",
-        top_k=10,
+        top_k=30,
     )
 
 
