@@ -194,6 +194,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "english-words" },
+    { name = "httpx" },
     { name = "numpy" },
     { name = "ollama" },
     { name = "wordfreq" },
@@ -207,6 +208,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "english-words", specifier = "==2.0.2" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "numpy", specifier = ">=2.0,<3" },
     { name = "ollama", specifier = ">=0.5,<1" },
     { name = "wordfreq", specifier = "==3.1.1" },

@@ -4,8 +4,9 @@ Find words with similar meanings using a completely local embedding model.
 This project:
 
 - runs `nomic-embed-text:v1.5` through [Ollama](https://ollama.com/);
-- builds a reusable index of 300,000 English words;
-- searches focused 50k, default 100k, or broad 300k vocabulary slices;
+- builds a reusable index of up to 1,000,000 English words;
+- searches focused 50k, default 100k, broad 300k, `ultra` 500k, or
+  `ultraultra` 1M vocabulary slices;
 - saves `/config` preferences between sessions;
 - performs no network requests after setup.
 
@@ -14,7 +15,8 @@ The default search returns the 30 closest words from the 100k vocabulary.
 ## Requirements
 
 - Linux, macOS, or Windows
-- About 2 GB of free disk space for the model, environment, and word index
+- About 2 GB of free disk space for the standard 300k index, or 6 GB while
+  building the 1M index
 - [Git](https://git-scm.com/downloads)
 - [Ollama](https://ollama.com/download)
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
@@ -96,9 +98,9 @@ The model download is approximately 274 MB.
 uv run build-word-index
 ```
 
-This is a one-time operation that embeds 300,000 words. Runtime depends on the
-CPU or GPU; expect it to take several minutes or longer. The completed
-float32 index is approximately 900 MB and is stored in `data/`.
+This builds the standard 300,000-word index. Runtime depends on the CPU or GPU;
+expect it to take several minutes or longer. The completed float32 index is
+approximately 900 MB and is stored in `data/`.
 
 Progress is saved after every batch. If the build is stopped, rerun the same
 command to resume from the latest completed batch:
@@ -108,6 +110,33 @@ uv run build-word-index
 ```
 
 Keep Ollama running until the build finishes.
+
+### Optional ultra indexes
+
+Build the 500,000-word `ultra` index:
+
+```bash
+uv run build-word-index --words 500000
+```
+
+Or build the complete 1,000,000-word `ultraultra` index:
+
+```bash
+uv run build-word-index --words 1000000
+```
+
+Larger builds extend an existing smaller index and reuse every vector already
+calculated. They do not start over. The first ultra build also downloads an
+approximately 475 MB compressed English Wiktionary extract from Kaikki.
+
+Approximate final vector-matrix sizes:
+
+- 300k: 900 MB
+- `ultra` 500k: 1.4 GiB
+- `ultraultra` 1M: 2.9 GiB
+
+The smaller search modes remain slices of the same matrix, so their vectors
+are never duplicated.
 
 ## Usage
 
@@ -126,7 +155,7 @@ word> apple
 
 Interactive commands:
 
-- `/config` changes the vocabulary size and number of displayed words.
+- `/config` changes the vocabulary mode and number of displayed words.
 - `/quit` exits.
 - `/exit` is an alias for `/quit`.
 
@@ -151,6 +180,11 @@ Available vocabulary modes:
 - `50k`: focused and faster, containing the most common words
 - `100k`: default balance of coverage and relevance
 - `300k`: broad mode containing rare and specialized words
+- `ultra`: experimental 500k mode containing additional dictionary headwords
+- `ultraultra`: experimental 1M mode containing very rare headwords and forms
+
+The ultra modes appear in `/config` immediately, but selecting one requires an
+index built to at least that size.
 
 The query does not need to appear in the vocabulary. An exact copy of the
 query is removed from its own results.
@@ -222,8 +256,17 @@ Run the tests:
 uv run pytest
 ```
 
-The vocabulary starts with `wordfreq`'s frequency-ranked English large
-wordlist. Because that source contains fewer than 300,000 eligible lowercase
-ASCII entries, the broad tail is filled deterministically from the
-MIT-licensed `english-words` Web2 dictionary. Only unique entries matching
-`[a-z]+` are indexed.
+The vocabulary preserves a fixed source order so larger indexes can extend
+smaller ones:
+
+1. `wordfreq`'s frequency-ranked English large wordlist
+2. the MIT-licensed `english-words` Web2 dictionary
+3. the MIT-licensed `english-words` GCIDE dictionary
+4. English Wiktionary headwords and forms from
+   [Kaikki](https://kaikki.org/dictionary/English/), derived from Wiktionary
+   under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+
+Only unique lowercase entries matching `[a-z]+` are indexed. Kaikki headwords
+are ordered before derived forms, keeping the 500k mode cleaner while allowing
+the 1M mode to reach maximum breadth. The downloaded source and generated
+index remain local and are excluded from Git.

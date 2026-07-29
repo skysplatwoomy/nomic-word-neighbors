@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -67,9 +68,10 @@ def configure_session(
     input_func: Callable[[str], str] = input,
     output_func: Callable[[str], None] = print,
 ) -> tuple[str, int]:
+    mode_choices = "/".join(VOCABULARY_MODES)
     while True:
         raw_mode = input_func(
-            "vocabulary [50k/100k/300k] "
+            f"vocabulary [{mode_choices}] "
             f"(current: {vocabulary_mode}, Enter to keep)> "
         ).strip().lower()
         if not raw_mode:
@@ -77,7 +79,7 @@ def configure_session(
         if raw_mode in VOCABULARY_MODES:
             vocabulary_mode = raw_mode
             break
-        output_func("error: choose 50k, 100k, or 300k")
+        output_func(f"error: choose {', '.join(VOCABULARY_MODES)}")
 
     while True:
         raw_top = input_func(
@@ -106,6 +108,7 @@ def print_neighbors(
     embeddings,
     embedder: OllamaEmbedder,
 ) -> None:
+    started = time.perf_counter()
     query_vector = embedder.embed([TASK_PREFIX + word])[0]
     neighbors = nearest_words(
         words=words,
@@ -115,7 +118,11 @@ def print_neighbors(
         top_k=top_k,
         query_word=word,
     )
-    print(f"\nClosest words to '{word}' ({vocabulary_size:,}-word vocabulary):")
+    response_time = time.perf_counter() - started
+    print(
+        f"\n{top_k} closest words to '{word}' "
+        f"({vocabulary_size:,}-word vocabulary, {response_time:.3f}s):"
+    )
     for rank, neighbor in enumerate(neighbors, start=1):
         print(f"{rank:>2}. {neighbor.word:<24} {neighbor.score:.4f}")
     print()

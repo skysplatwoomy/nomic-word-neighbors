@@ -7,6 +7,7 @@ from pathlib import Path
 from .config import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_DATA_DIR,
+    DEFAULT_INDEX_SIZE,
     MAX_VOCABULARY_SIZE,
     MODEL_NAME,
 )
@@ -22,7 +23,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--words",
         type=int,
-        default=MAX_VOCABULARY_SIZE,
+        default=DEFAULT_INDEX_SIZE,
         help="number of words to index (default: 300000)",
     )
     parser.add_argument(
@@ -76,10 +77,34 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     paths = IndexPaths(args.data_dir.resolve())
+    last_download_percent = -1
+
+    def download_progress(downloaded: int, total: int | None) -> None:
+        nonlocal last_download_percent
+        if total:
+            percent = int(downloaded * 100 / total)
+            if percent < last_download_percent + 5 and downloaded < total:
+                return
+            last_download_percent = percent
+            print(
+                f"Downloading Kaikki vocabulary source: "
+                f"{downloaded / 1024 / 1024:,.0f}/"
+                f"{total / 1024 / 1024:,.0f} MiB ({percent}%)",
+                flush=True,
+            )
+
     try:
         if args.force:
             remove_index_files(paths)
-        words = prepare_words(paths, args.words, english_vocabulary)
+        words = prepare_words(
+            paths,
+            args.words,
+            lambda size: english_vocabulary(
+                size,
+                sources_dir=paths.data_dir / "sources",
+                download_callback=download_progress,
+            ),
+        )
         print(
             f"Building {len(words):,}-word index with {MODEL_NAME} in "
             f"{paths.data_dir}",
