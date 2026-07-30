@@ -11,9 +11,24 @@ from .config import (
     MAX_VOCABULARY_SIZE,
     MODEL_NAME,
 )
+from .definition_index import (
+    build_definition_index,
+    remove_definition_index,
+)
 from .index import IndexPaths, build_index, prepare_words, remove_index_files
 from .ollama_backend import OllamaEmbedder
-from .vocabulary import english_vocabulary
+from .semantic import (
+    build_semantic_catalog,
+    build_semantic_lexicon,
+    load_semantic_catalog,
+)
+from .vocabulary import (
+    KAIKKI_ENGLISH_URL,
+    KAIKKI_FILENAME,
+    download_with_resume,
+    english_vocabulary,
+    file_sha256,
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -64,6 +79,25 @@ def progress(
     )
 
 
+def definition_progress(
+    stage: str,
+    completed: int,
+    total: int,
+    starting_completed: int,
+    elapsed: float,
+) -> None:
+    processed = completed - starting_completed
+    rate = processed / elapsed if elapsed > 0 else 0.0
+    remaining = (total - completed) / rate if rate > 0 else 0.0
+    noun = "vectors" if stage == "vectors" else "graph entries"
+    print(
+        f"Definitions ({stage}): {completed:>7,}/{total:,} {noun} "
+        f"({completed / total:6.2%}) | {rate:,.1f}/s | "
+        f"ETA {remaining / 60:,.1f} min",
+        flush=True,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if not 0 < args.words <= MAX_VOCABULARY_SIZE:
@@ -96,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.force:
             remove_index_files(paths)
+            remove_definition_index(paths.data_dir)
         words = prepare_words(
             paths,
             args.words,
@@ -117,6 +152,37 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             progress_callback=progress,
         )
+        sources_dir = paths.data_dir / "sources"
+        kaikki_path = sources_dir / KAIKKI_FILENAME
+        download_with_resume(
+            KAIKKI_ENGLISH_URL,
+            kaikki_path,
+            progress_callback=download_progress,
+        )
+        print("Preparing definition lexicon from Kaikki...", flush=True)
+        lexicon_path = sources_dir / "kaikki-english-definitions.sqlite3"
+        build_semantic_lexicon(
+            kaikki_path,
+            lexicon_path,
+            progress_callback=lambda rows: print(
+                f"Definition lexicon: {rows:,} source entries",
+                flush=True,
+            ),
+        )
+        print("Preparing deterministic definition catalog...", flush=True)
+        build_semantic_catalog(
+            words=words,
+            vocabulary_sha256=file_sha256(paths.vocabulary),
+            lexicon_path=lexicon_path,
+            data_dir=paths.data_dir,
+        )
+        catalog = load_semantic_catalog(paths.data_dir)
+        definition_metadata = build_definition_index(
+            catalog=catalog,
+            embedder=OllamaEmbedder(MODEL_NAME, host=args.host),
+            batch_size=args.batch_size,
+            progress_callback=definition_progress,
+        )
     except KeyboardInterrupt:
         print(
             "\nBuild interrupted. Completed batches were saved; run the same "
@@ -130,7 +196,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Index ready: {int(metadata['word_count']):,} words × "
-        f"{int(metadata['dimensions'])} dimensions"
+        f"{int(metadata['dimensions'])} dimensions; "
+        f"{int(definition_metadata['sense_count']):,} definition senses × "
+        f"{int(definition_metadata['dimensions'])} dimensions"
     )
     return 0
 
