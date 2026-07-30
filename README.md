@@ -7,6 +7,9 @@ This project:
 - builds a reusable index of up to 1,000,000 English words;
 - searches focused 50k, default 100k, broad 300k, `ultra` 500k, or
   `ultraultra` 1M vocabulary slices;
+- supports word-only, definition-only, and hybrid semantic ranking;
+- resolves inflections and ambiguous forms across lemma families, with
+  optional sense-balanced results;
 - saves `/config` preferences between sessions;
 - performs no network requests after setup.
 
@@ -15,8 +18,8 @@ The default search returns the 30 closest words from the 100k vocabulary.
 ## Requirements
 
 - Linux, macOS, or Windows
-- About 2 GB of free disk space for the standard 300k index, or 6 GB while
-  building the 1M index
+- About 4 GB of free disk space for the standard 300k build, or at least
+  10 GB while building the complete 1M word and definition indexes
 - [Git](https://git-scm.com/downloads)
 - [Ollama](https://ollama.com/download)
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
@@ -98,12 +101,20 @@ The model download is approximately 274 MB.
 uv run build-word-index
 ```
 
-This builds the standard 300,000-word index. Runtime depends on the CPU or GPU;
-expect it to take several minutes or longer. The completed float32 index is
-approximately 900 MB and is stored in `data/`.
+This builds the standard 300,000-word index and its definition index. Runtime
+depends on the CPU or GPU; expect it to take several minutes or longer. The
+builder:
 
-Progress is saved after every batch. If the build is stopped, rerun the same
-command to resume from the latest completed batch:
+1. embeds each vocabulary word;
+2. downloads and parses the Kaikki English Wiktionary extract;
+3. embeds dictionary senses without injecting their headword spelling;
+4. creates a local approximate-search graph for definition candidates.
+
+The exact word and definition vectors, search graph, metadata, and progress
+files are stored in `data/`.
+
+Progress is saved throughout the word-vector, definition-vector, and search
+graph stages. If the build is stopped, rerun the same command to resume:
 
 ```bash
 uv run build-word-index
@@ -125,9 +136,10 @@ Or build the complete 1,000,000-word `ultraultra` index:
 uv run build-word-index --words 1000000
 ```
 
-Larger builds extend an existing smaller index and reuse every vector already
-calculated. They do not start over. The first ultra build also downloads an
-approximately 475 MB compressed English Wiktionary extract from Kaikki.
+Larger builds extend an existing smaller index and reuse compatible vectors
+already calculated. They do not start over. Every build uses an approximately
+475 MB compressed English Wiktionary extract from Kaikki; the download and
+parsed cache are reused.
 
 Approximate final vector-matrix sizes:
 
@@ -135,8 +147,17 @@ Approximate final vector-matrix sizes:
 - `ultra` 500k: 1.4 GiB
 - `ultraultra` 1M: 2.9 GiB
 
+For the current 1M vocabulary, the generated definition index contains
+615,185 senses. Its contiguous vectors use approximately 902 MB, its USearch
+graph uses approximately 989 MB, and the complete `data/` directory uses
+approximately 5.6 GB.
+
 The smaller search modes remain slices of the same matrix, so their vectors
 are never duplicated.
+
+Definition vectors use the dimension returned by the configured embedding
+model. The current Nomic configuration returns 768 dimensions, but the index
+format does not assume that value.
 
 ## Usage
 
@@ -149,13 +170,15 @@ uv run similar-words
 Enter any word containing the letters `a-z`:
 
 ```text
-Nomic word neighbors (100k vocabulary, top 30). Commands: /config, /quit, /exit
+Nomic word neighbors (100k vocabulary, top 30, hybrid ranking, sense balance on).
+Commands: /config, /quit, /exit
 word> apple
 ```
 
 Interactive commands:
 
-- `/config` changes the vocabulary mode and number of displayed words.
+- `/config` changes the vocabulary mode, number of displayed words, ranking
+  mode, definition-detail preference, and sense-balancing preference.
 - `/quit` exits.
 - `/exit` is an alias for `/quit`.
 
@@ -173,7 +196,30 @@ Temporarily override the saved settings for one run:
 ```bash
 uv run similar-words apple --vocab 50k --top 15
 uv run similar-words banana --vocab 300k --top 50
+uv run similar-words bank --ranking definition --details
+uv run similar-words run --ranking word --no-details
+uv run similar-words bank --balance-senses
+uv run similar-words bank --no-balance-senses
 ```
+
+Ranking modes:
+
+- `word`: the original isolated-word embedding search
+- `definition`: dictionary-sense similarity only
+- `hybrid`: default; 80% definition similarity and 20% word similarity
+
+With details enabled, definition and hybrid results identify the query sense
+that produced each match and print the matched candidate definition below the
+result. Both are hidden when details are disabled. CLI flags override the saved
+preference for one invocation.
+
+Sense balancing is enabled by default. It selects one result at a time from
+each query sense in dictionary order, while preserving exact-score order
+within each sense and returning each lemma family at most once. This prevents
+one obscure or generic meaning from consuming the entire result list. Turn it
+off in `/config`, or temporarily with `--no-balance-senses`, to restore a
+single global score order. Queries without dictionary senses use the raw-word
+fallback and are not affected by sense balancing.
 
 Available vocabulary modes:
 
@@ -188,6 +234,11 @@ index built to at least that size.
 
 The query does not need to appear in the vocabulary. An exact copy of the
 query is removed from its own results.
+
+If a query has no dictionary sense, definition search explicitly falls back to
+searching its raw word vector against definition vectors. The output labels
+this cross-format path as `raw-word fallback`; it is not presented as a
+dictionary sense.
 
 ## Index and settings management
 
@@ -239,10 +290,25 @@ resuming. If those files are incompatible and restarting is acceptable:
 uv run build-word-index --force
 ```
 
+### The definition index is missing
+
+Rerun the builder with the same word count as the completed word index:
+
+```bash
+uv run build-word-index --words 1000000
+```
+
+Until it completes, the original index remains available with:
+
+```bash
+uv run similar-words example --ranking word
+```
+
 ### Change temporary query settings
 
-Use `--vocab` and `--top`. These flags do not overwrite the values saved by
-`/config`:
+Use `--vocab`, `--top`, `--ranking`, `--details`, `--no-details`,
+`--balance-senses`, and `--no-balance-senses`. These flags do not overwrite
+the values saved by `/config`:
 
 ```bash
 uv run similar-words example --vocab 100k --top 30
@@ -270,3 +336,17 @@ Only unique lowercase entries matching `[a-z]+` are indexed. Kaikki headwords
 are ordered before derived forms, keeping the 500k mode cleaner while allowing
 the 1M mode to reach maximum breadth. The downloaded source and generated
 index remain local and are excluded from Git.
+
+For definition ranking, Kaikki senses are stored separately from grammatical
+`form-of` and `alt-of` relationships. A spelling can belong to multiple lemma
+families, and definition/hybrid output returns at most one representative from
+each matched family. The canonical family headword is preferred as the
+displayed representative when it is present in the active vocabulary. Sense
+prompts contain only part of speech, selected semantic labels, and definition
+text; the headword is not inserted.
+
+USearch retrieves likely definition senses from a float16 cosine HNSW graph.
+Final scores are recalculated from a separate contiguous, memory-mapped
+float16 vector matrix, using float32 arithmetic after quantization. The project
+manifest allows compatible USearch 2.x releases, while `uv.lock` pins the
+exact tested release.
