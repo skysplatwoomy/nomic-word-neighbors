@@ -9,7 +9,8 @@ from .index import atomic_write_json, read_json
 DEFAULT_VOCABULARY_MODE = "100k"
 DEFAULT_RANKING_MODE = "hybrid"
 RANKING_MODES = ("word", "definition", "hybrid")
-SETTINGS_FORMAT_VERSION = 3
+DEFINITION_DETAIL_MODES = ("off", "on", "short")
+SETTINGS_FORMAT_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class Settings:
     vocabulary_mode: str = DEFAULT_VOCABULARY_MODE
     top_k: int = DEFAULT_TOP_K
     ranking_mode: str = DEFAULT_RANKING_MODE
-    show_details: bool = False
+    definition_details: str = "off"
     balance_senses: bool = True
 
 
@@ -33,8 +34,11 @@ def validate_settings(settings: Settings) -> None:
         raise ValueError(
             "ranking_mode must be one of: " + ", ".join(RANKING_MODES)
         )
-    if not isinstance(settings.show_details, bool):
-        raise ValueError("show_details must be true or false")
+    if settings.definition_details not in DEFINITION_DETAIL_MODES:
+        raise ValueError(
+            "definition_details must be one of: "
+            + ", ".join(DEFINITION_DETAIL_MODES)
+        )
     if not isinstance(settings.balance_senses, bool):
         raise ValueError("balance_senses must be true or false")
 
@@ -45,8 +49,13 @@ def load_settings(path: Path) -> Settings:
     try:
         payload = read_json(path)
         format_version = payload.get("format_version")
-        if format_version not in {1, 2, SETTINGS_FORMAT_VERSION}:
+        if format_version not in {1, 2, 3, SETTINGS_FORMAT_VERSION}:
             raise ValueError("unsupported settings format")
+        if (
+            format_version in {2, 3}
+            and not isinstance(payload.get("show_details"), bool)
+        ):
+            raise ValueError("show_details must be true or false")
         settings = Settings(
             vocabulary_mode=str(payload["vocabulary_mode"]),
             top_k=int(payload["top_k"]),
@@ -55,10 +64,18 @@ def load_settings(path: Path) -> Settings:
                 if format_version == 1
                 else str(payload["ranking_mode"])
             ),
-            show_details=(
-                False
-                if format_version == 1
-                else payload["show_details"]
+            definition_details=(
+                (
+                    "on"
+                    if payload["show_details"]
+                    else "off"
+                )
+                if format_version in {2, 3}
+                else (
+                    "off"
+                    if format_version == 1
+                    else str(payload["definition_details"])
+                )
             ),
             balance_senses=(
                 True
@@ -79,8 +96,8 @@ def save_settings(path: Path, settings: Settings) -> None:
         {
             "format_version": SETTINGS_FORMAT_VERSION,
             "balance_senses": settings.balance_senses,
+            "definition_details": settings.definition_details,
             "ranking_mode": settings.ranking_mode,
-            "show_details": settings.show_details,
             "top_k": settings.top_k,
             "vocabulary_mode": settings.vocabulary_mode,
         },

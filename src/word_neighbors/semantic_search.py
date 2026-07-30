@@ -129,6 +129,8 @@ def nearest_semantic_words(
     graph: Index,
     word_id_by_value: dict[str, int] | None = None,
     balance_senses: bool = True,
+    supplied_query_vectors: np.ndarray | None = None,
+    supplied_query_sense_ids: np.ndarray | None = None,
 ) -> list[SemanticNeighbor]:
     if ranking_mode not in {"definition", "hybrid"}:
         raise ValueError("Semantic search requires definition or hybrid mode.")
@@ -156,18 +158,42 @@ def nearest_semantic_words(
             word: index for index, word in enumerate(words)
         }
     query_word_id = word_id_by_value.get(query_word)
-    query_sense_ids = (
-        catalog.sense_ids_for_word(query_word_id)
-        if query_word_id is not None
-        else np.empty(0, dtype=np.int32)
-    )
-    query_fallback = len(query_sense_ids) == 0
-    if query_fallback:
-        query_vectors = raw_query.reshape(1, -1)
-    else:
-        query_vectors = _normalize_rows(
-            definition_vectors[query_sense_ids]
+    if (supplied_query_vectors is None) != (
+        supplied_query_sense_ids is None
+    ):
+        raise ValueError(
+            "Supplied query vectors and sense ids must be provided together."
         )
+    if supplied_query_vectors is not None:
+        query_vectors = _normalize_rows(supplied_query_vectors)
+        query_sense_ids = np.asarray(
+            supplied_query_sense_ids,
+            dtype=np.int64,
+        )
+        if len(query_vectors) != len(query_sense_ids):
+            raise ValueError(
+                "Supplied query vectors and sense ids must have equal lengths."
+            )
+        if not len(query_sense_ids):
+            raise ValueError("At least one supplied query sense is required.")
+        if query_vectors.shape[1] != raw_query.shape[0]:
+            raise ValueError(
+                "Supplied query and definition-vector dimensions do not match."
+            )
+        query_fallback = False
+    else:
+        query_sense_ids = (
+            catalog.sense_ids_for_word(query_word_id)
+            if query_word_id is not None
+            else np.empty(0, dtype=np.int32)
+        )
+        query_fallback = len(query_sense_ids) == 0
+        if query_fallback:
+            query_vectors = raw_query.reshape(1, -1)
+        else:
+            query_vectors = _normalize_rows(
+                definition_vectors[query_sense_ids]
+            )
 
     candidate_families = _definition_candidates(
         graph=graph,

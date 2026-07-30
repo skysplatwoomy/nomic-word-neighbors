@@ -13,6 +13,8 @@ import numpy as np
 from usearch.index import Index
 
 from .config import MODEL_NAME
+from .embedding_batches import ordered_embedding_batches
+from .embedding_profile import EmbeddingProfile, legacy_nomic_profile
 from .index import atomic_write_json, read_json
 from .semantic import (
     SEMANTIC_CATALOG_VERSION,
@@ -21,11 +23,11 @@ from .semantic import (
 )
 from .vocabulary import file_sha256
 
-DEFINITION_INDEX_FORMAT_VERSION = 1
+DEFINITION_INDEX_FORMAT_VERSION = 2
 HNSW_CONNECTIVITY = 16
 HNSW_EXPANSION_ADD = 128
 HNSW_EXPANSION_SEARCH = 128
-HNSW_CHECKPOINT_SIZE = 100_000
+HNSW_ADD_BATCH_SIZE = 100_000
 
 
 class Embedder(Protocol):
@@ -76,24 +78,6 @@ def remove_definition_index(data_dir: Path) -> None:
         definition_path(data_dir, name).unlink(missing_ok=True)
 
 
-def _normalized_batch(
-    embedder: Embedder,
-    prompts: list[str],
-) -> np.ndarray:
-    batch = np.asarray(embedder.embed(prompts), dtype=np.float32)
-    if batch.ndim != 2 or batch.shape[0] != len(prompts):
-        raise RuntimeError(
-            f"Embedding backend returned {batch.shape} for "
-            f"{len(prompts)} definition prompts."
-        )
-    if batch.shape[1] <= 0:
-        raise RuntimeError("Embedding backend returned zero dimensions.")
-    norms = np.linalg.norm(batch, axis=1, keepdims=True)
-    if np.any(norms == 0):
-        raise RuntimeError("Embedding backend returned a zero vector.")
-    return batch / norms
-
-
 def _prefix_sha256(path: Path, line_count: int) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -114,11 +98,12 @@ def _vector_progress(
     dimensions: int,
     completed: int,
     senses_sha256: str,
+    profile: EmbeddingProfile | None,
 ) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "format_version": DEFINITION_INDEX_FORMAT_VERSION,
         "stage": "vectors",
-        "model": MODEL_NAME,
+        "model": profile.model if profile is not None else MODEL_NAME,
         "prompt_version": SEMANTIC_PROMPT_VERSION,
         "catalog_version": SEMANTIC_CATALOG_VERSION,
         "sense_count": catalog.sense_count,
@@ -127,6 +112,9 @@ def _vector_progress(
         "dtype": "float16",
         "senses_sha256": senses_sha256,
     }
+    if profile is not None:
+        payload["embedding_profile"] = profile.to_metadata()
+    return payload
 
 
 def _graph_progress(
@@ -135,12 +123,14 @@ def _graph_progress(
     dimensions: int,
     completed: int,
     senses_sha256: str,
+    profile: EmbeddingProfile | None,
 ) -> dict[str, object]:
     payload = _vector_progress(
         catalog=catalog,
         dimensions=dimensions,
         completed=completed,
         senses_sha256=senses_sha256,
+        profile=profile,
     )
     payload["stage"] = "graph"
     return payload
@@ -151,16 +141,29 @@ def _validate_progress(
     *,
     catalog: SemanticCatalog,
     senses_sha256: str,
+    profile: EmbeddingProfile | None,
 ) -> tuple[str, int, int]:
+    supported_versions = (
+        {1, DEFINITION_INDEX_FORMAT_VERSION}
+        if profile is None
+        else {DEFINITION_INDEX_FORMAT_VERSION}
+    )
+    if progress.get("format_version") not in supported_versions:
+        raise RuntimeError(
+            "Partial definition index has an unsupported format. Rebuild "
+            "with --force."
+        )
     expected = {
-        "format_version": DEFINITION_INDEX_FORMAT_VERSION,
-        "model": MODEL_NAME,
         "prompt_version": SEMANTIC_PROMPT_VERSION,
         "catalog_version": SEMANTIC_CATALOG_VERSION,
         "sense_count": catalog.sense_count,
         "dtype": "float16",
         "senses_sha256": senses_sha256,
     }
+    if profile is not None:
+        expected["embedding_profile"] = profile.to_metadata()
+    else:
+        expected["model"] = MODEL_NAME
     mismatches = [
         key for key, expected_value in expected.items()
         if progress.get(key) != expected_value
@@ -204,6 +207,27 @@ def _load_existing_metadata(data_dir: Path) -> dict[str, object] | None:
     return read_json(path)
 
 
+def _metadata_profile_matches(
+    metadata: dict[str, object],
+    profile: EmbeddingProfile | None,
+) -> bool:
+    payload = metadata.get("embedding_profile")
+    if isinstance(payload, dict):
+        if profile is None:
+            return False
+        try:
+            stored = EmbeddingProfile.from_metadata(payload)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return stored.fingerprint == profile.fingerprint
+    if profile is None:
+        return metadata.get("model") == MODEL_NAME
+    if metadata.get("model") != profile.model:
+        return False
+    legacy = legacy_nomic_profile(int(metadata.get("dimensions", -1)))
+    return legacy.fingerprint == profile.fingerprint
+
+
 def build_definition_index(
     *,
     catalog: SemanticCatalog,
@@ -212,15 +236,29 @@ def build_definition_index(
     progress_callback: (
         Callable[[str, int, int, int, float], None] | None
     ) = None,
+    profile: EmbeddingProfile | None = None,
+    index_data_dir: Path | None = None,
+    workers: int = 1,
+    checkpoint_every: int = 10_000,
+    graph_checkpoint_every: int = 250_000,
 ) -> dict[str, object]:
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     if catalog.sense_count <= 0:
         raise RuntimeError("No eligible definition senses were found.")
+    if workers <= 0:
+        raise ValueError("workers must be positive")
+    if checkpoint_every <= 0:
+        raise ValueError("checkpoint_every must be positive")
+    if graph_checkpoint_every <= 0:
+        raise ValueError("graph_checkpoint_every must be positive")
 
-    data_dir = catalog.data_dir
+    data_dir = index_data_dir or catalog.data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
-    senses_path = definition_path(data_dir, "definition_senses.jsonl")
+    senses_path = definition_path(
+        catalog.data_dir,
+        "definition_senses.jsonl",
+    )
     senses_sha256 = file_sha256(senses_path)
     vectors_path = definition_vectors_path(data_dir)
     partial_vectors = _partial_vectors_path(data_dir)
@@ -234,10 +272,15 @@ def build_definition_index(
         if (
             existing_count == catalog.sense_count
             and existing_metadata.get("senses_sha256") == senses_sha256
+            and _metadata_profile_matches(existing_metadata, profile)
             and vectors_path.exists()
             and graph_path.exists()
         ):
-            load_definition_index(catalog)
+            load_definition_index(
+                catalog,
+                index_data_dir=data_dir,
+                expected_profile=profile,
+            )
             return existing_metadata
 
     dimensions = 0
@@ -251,6 +294,7 @@ def build_definition_index(
             progress,
             catalog=catalog,
             senses_sha256=senses_sha256,
+            profile=profile,
         )
         if (
             stage == "vectors"
@@ -274,6 +318,7 @@ def build_definition_index(
                     dimensions=dimensions,
                     completed=0,
                     senses_sha256=senses_sha256,
+                    profile=profile,
                 ),
             )
 
@@ -292,7 +337,11 @@ def build_definition_index(
                 sense_count=catalog.sense_count,
                 dimensions=dimensions,
             )
-        elif existing_metadata is not None and vectors_path.exists():
+        elif (
+            existing_metadata is not None
+            and vectors_path.exists()
+            and _metadata_profile_matches(existing_metadata, profile)
+        ):
             old_count = int(existing_metadata["sense_count"])
             old_dimensions = int(existing_metadata["dimensions"])
             old_hash = str(existing_metadata["senses_sha256"])
@@ -320,28 +369,32 @@ def build_definition_index(
 
         starting_completed = completed
         started = time.monotonic()
-        prompts = catalog.iter_prompts(start=completed)
-        while completed < catalog.sense_count:
-            count = min(batch_size, catalog.sense_count - completed)
-            prompt_batch = [next(prompts) for _ in range(count)]
-            batch = _normalized_batch(embedder, prompt_batch)
+        texts = catalog.iter_texts(start=completed)
+
+        def prompt_batches():
+            while True:
+                prompt_batch: list[str] = []
+                for _ in range(batch_size):
+                    try:
+                        text = next(texts)
+                    except StopIteration:
+                        break
+                    prompt_batch.append(
+                        profile.format_index(text)
+                        if profile is not None
+                        else "clustering: " + text
+                    )
+                if not prompt_batch:
+                    return
+                yield prompt_batch
+
+        last_checkpoint = completed
+
+        def save_vector_checkpoint() -> None:
+            nonlocal last_checkpoint
             if matrix is None:
-                dimensions = int(batch.shape[1])
-                matrix = np.lib.format.open_memmap(
-                    partial_vectors,
-                    mode="w+",
-                    dtype=np.float16,
-                    shape=(catalog.sense_count, dimensions),
-                )
-            elif batch.shape[1] != dimensions:
-                raise RuntimeError(
-                    f"Definition embedding dimensions changed from "
-                    f"{dimensions} to {batch.shape[1]}."
-                )
-            end = completed + count
-            matrix[completed:end] = batch.astype(np.float16)
+                return
             matrix.flush()
-            completed = end
             atomic_write_json(
                 progress_path,
                 _vector_progress(
@@ -349,16 +402,72 @@ def build_definition_index(
                     dimensions=dimensions,
                     completed=completed,
                     senses_sha256=senses_sha256,
+                    profile=profile,
                 ),
             )
-            if progress_callback:
-                progress_callback(
-                    "vectors",
-                    completed,
-                    catalog.sense_count,
-                    starting_completed,
-                    time.monotonic() - started,
-                )
+            last_checkpoint = completed
+
+        try:
+            for prompt_batch, embedded in ordered_embedding_batches(
+                embedder,
+                prompt_batches(),
+                workers=workers,
+            ):
+                batch = np.asarray(embedded, dtype=np.float32)
+                if (
+                    batch.ndim != 2
+                    or batch.shape[0] != len(prompt_batch)
+                ):
+                    raise RuntimeError(
+                        f"Embedding backend returned {batch.shape} for "
+                        f"{len(prompt_batch)} definition prompts."
+                    )
+                norms = np.linalg.norm(batch, axis=1, keepdims=True)
+                if np.any(norms == 0):
+                    raise RuntimeError(
+                        "Embedding backend returned a zero vector."
+                    )
+                batch = batch / norms
+                if matrix is None:
+                    dimensions = int(batch.shape[1])
+                    matrix = np.lib.format.open_memmap(
+                        partial_vectors,
+                        mode="w+",
+                        dtype=np.float16,
+                        shape=(catalog.sense_count, dimensions),
+                    )
+                elif batch.shape[1] != dimensions:
+                    raise RuntimeError(
+                        f"Definition embedding dimensions changed from "
+                        f"{dimensions} to {batch.shape[1]}."
+                    )
+                if (
+                    profile is not None
+                    and batch.shape[1] != profile.actual_dimensions
+                ):
+                    raise RuntimeError(
+                        "Definition dimensions do not match the selected "
+                        "embedding profile."
+                    )
+                end = completed + len(prompt_batch)
+                matrix[completed:end] = batch.astype(np.float16)
+                completed = end
+                if (
+                    completed - last_checkpoint >= checkpoint_every
+                    or completed == catalog.sense_count
+                ):
+                    save_vector_checkpoint()
+                if progress_callback:
+                    progress_callback(
+                        "vectors",
+                        completed,
+                        catalog.sense_count,
+                        starting_completed,
+                        time.monotonic() - started,
+                    )
+        except BaseException:
+            save_vector_checkpoint()
+            raise
 
         if matrix is None:
             raise RuntimeError("Definition vector build produced no matrix.")
@@ -373,6 +482,7 @@ def build_definition_index(
                 dimensions=dimensions,
                 completed=0,
                 senses_sha256=senses_sha256,
+                profile=profile,
             ),
         )
 
@@ -390,10 +500,12 @@ def build_definition_index(
             graph_progress,
             catalog=catalog,
             senses_sha256=senses_sha256,
+            profile=profile,
         )
         if graph_stage != "graph" or graph_dimensions != dimensions:
             raise RuntimeError("Definition graph progress is incompatible.")
 
+    graph_already_final = False
     if (
         graph_completed == catalog.sense_count
         and graph_path.exists()
@@ -402,6 +514,7 @@ def build_definition_index(
         index = Index.restore(graph_path, view=False)
         if index is None:
             raise RuntimeError("Could not restore completed definition graph.")
+        graph_already_final = True
     elif graph_completed and partial_graph.exists():
         index = Index.restore(partial_graph, view=False)
         if index is None:
@@ -414,6 +527,7 @@ def build_definition_index(
             and int(existing_metadata.get("sense_count", -1))
             < catalog.sense_count
             and int(existing_metadata.get("dimensions", -1)) == dimensions
+            and _metadata_profile_matches(existing_metadata, profile)
         ):
             old_count = int(existing_metadata["sense_count"])
             old_hash = str(existing_metadata["senses_sha256"])
@@ -432,18 +546,10 @@ def build_definition_index(
 
     graph_start = graph_completed
     graph_started = time.monotonic()
-    while graph_completed < catalog.sense_count:
-        end = min(
-            graph_completed + HNSW_CHECKPOINT_SIZE,
-            catalog.sense_count,
-        )
-        keys = np.arange(graph_completed, end, dtype=np.uint64)
-        index.add(
-            keys,
-            np.asarray(vectors[graph_completed:end], dtype=np.float32),
-            copy=True,
-        )
-        graph_completed = end
+    last_graph_checkpoint = graph_completed
+
+    def save_graph_checkpoint() -> None:
+        nonlocal last_graph_checkpoint
         index.save(partial_graph)
         atomic_write_json(
             progress_path,
@@ -452,19 +558,50 @@ def build_definition_index(
                 dimensions=dimensions,
                 completed=graph_completed,
                 senses_sha256=senses_sha256,
+                profile=profile,
             ),
         )
-        if progress_callback:
-            progress_callback(
-                "graph",
-                graph_completed,
-                catalog.sense_count,
-                graph_start,
-                time.monotonic() - graph_started,
-            )
+        last_graph_checkpoint = graph_completed
 
-    index.save(partial_graph)
-    os.replace(partial_graph, graph_path)
+    try:
+        while graph_completed < catalog.sense_count:
+            end = min(
+                graph_completed + HNSW_ADD_BATCH_SIZE,
+                catalog.sense_count,
+            )
+            keys = np.arange(graph_completed, end, dtype=np.uint64)
+            index.add(
+                keys,
+                np.asarray(
+                    vectors[graph_completed:end],
+                    dtype=np.float16,
+                ),
+                copy=True,
+            )
+            graph_completed = end
+            if (
+                graph_completed - last_graph_checkpoint
+                >= graph_checkpoint_every
+                or graph_completed == catalog.sense_count
+            ):
+                save_graph_checkpoint()
+            if progress_callback:
+                progress_callback(
+                    "graph",
+                    graph_completed,
+                    catalog.sense_count,
+                    graph_start,
+                    time.monotonic() - graph_started,
+                )
+    except BaseException:
+        if graph_completed > last_graph_checkpoint:
+            save_graph_checkpoint()
+        raise
+
+    if not graph_already_final:
+        if not partial_graph.exists():
+            save_graph_checkpoint()
+        os.replace(partial_graph, graph_path)
     metadata = {
         "format_version": DEFINITION_INDEX_FORMAT_VERSION,
         "status": "complete",
@@ -474,6 +611,7 @@ def build_definition_index(
         "sense_count": catalog.sense_count,
         "family_count": len(catalog.families),
         "word_count": catalog.word_count,
+        "catalog_path": os.path.relpath(catalog.data_dir, data_dir),
         "dimensions": dimensions,
         "vector_dtype": "float16",
         "metric": "cosine",
@@ -484,6 +622,9 @@ def build_definition_index(
         "hnsw_expansion_search": HNSW_EXPANSION_SEARCH,
         "usearch_version": version("usearch"),
     }
+    metadata["model"] = profile.model if profile is not None else MODEL_NAME
+    if profile is not None:
+        metadata["embedding_profile"] = profile.to_metadata()
     atomic_write_json(definition_metadata_path(data_dir), metadata)
     progress_path.unlink(missing_ok=True)
     return metadata
@@ -502,8 +643,11 @@ def _new_index(dimensions: int) -> Index:
 
 def load_definition_index(
     catalog: SemanticCatalog,
+    *,
+    index_data_dir: Path | None = None,
+    expected_profile: EmbeddingProfile | None = None,
 ) -> tuple[np.memmap, Index, dict[str, object]]:
-    data_dir = catalog.data_dir
+    data_dir = index_data_dir or catalog.data_dir
     required_paths = (
         definition_vectors_path(data_dir),
         definition_graph_path(data_dir),
@@ -515,10 +659,13 @@ def load_definition_index(
             "--ranking word."
         )
     metadata = read_json(definition_metadata_path(data_dir))
+    if metadata.get("format_version") not in {
+        1,
+        DEFINITION_INDEX_FORMAT_VERSION,
+    }:
+        raise RuntimeError("Definition index has an unsupported format.")
     expected = {
-        "format_version": DEFINITION_INDEX_FORMAT_VERSION,
         "status": "complete",
-        "model": MODEL_NAME,
         "prompt_version": SEMANTIC_PROMPT_VERSION,
         "catalog_version": SEMANTIC_CATALOG_VERSION,
         "sense_count": catalog.sense_count,
@@ -534,6 +681,10 @@ def load_definition_index(
         raise RuntimeError(
             "Definition index is incompatible in: " + ", ".join(mismatches)
         )
+    if not _metadata_profile_matches(metadata, expected_profile):
+        raise RuntimeError(
+            "Definition index is incompatible in: embedding_profile"
+        )
     dimensions = int(metadata["dimensions"])
     if dimensions <= 0:
         raise RuntimeError("Definition index has invalid dimensions.")
@@ -544,7 +695,7 @@ def load_definition_index(
         dimensions=dimensions,
     )
     if file_sha256(
-        definition_path(data_dir, "definition_senses.jsonl")
+        definition_path(catalog.data_dir, "definition_senses.jsonl")
     ) != metadata.get("senses_sha256"):
         raise RuntimeError("Definition sense catalog does not match its index.")
     graph = Index.restore(definition_graph_path(data_dir), view=True)

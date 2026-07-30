@@ -6,9 +6,59 @@ import numpy as np
 import ollama
 
 
+def _value(item, name: str):
+    if hasattr(item, name):
+        return getattr(item, name)
+    if isinstance(item, dict):
+        return item.get(name)
+    return None
+
+
+def resolve_model(
+    model: str,
+    *,
+    host: str | None = None,
+) -> tuple[str, str]:
+    client = ollama.Client(host=host) if host else ollama.Client()
+    try:
+        response = client.list()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not list Ollama models. Ensure Ollama is running: {exc}"
+        ) from exc
+    models = _value(response, "models") or []
+    requested = model.strip()
+    accepted = {requested}
+    if ":" not in requested:
+        accepted.add(requested + ":latest")
+    for installed in models:
+        installed_name = _value(installed, "model") or _value(
+            installed, "name"
+        )
+        if installed_name in accepted:
+            digest = _value(installed, "digest")
+            if not digest:
+                raise RuntimeError(
+                    f"Ollama did not report a digest for '{installed_name}'."
+                )
+            return str(installed_name), str(digest)
+    raise RuntimeError(
+        f"Ollama model '{model}' is not installed. Run: ollama pull {model}"
+    )
+
+
 class OllamaEmbedder:
-    def __init__(self, model: str, host: str | None = None) -> None:
+    def __init__(
+        self,
+        model: str,
+        host: str | None = None,
+        *,
+        dimensions: int | None = None,
+        keep_alive: str | float | None = "30m",
+    ) -> None:
         self.model = model
+        self.dimensions = dimensions
+        self.keep_alive = keep_alive
         self.client = ollama.Client(host=host) if host else ollama.Client()
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
@@ -17,6 +67,8 @@ class OllamaEmbedder:
                 model=self.model,
                 input=list(texts),
                 truncate=False,
+                dimensions=self.dimensions,
+                keep_alive=self.keep_alive,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -36,7 +88,4 @@ class OllamaEmbedder:
                 f"({len(texts)}, embedding_dimensions)."
             )
 
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        if np.any(norms == 0):
-            raise RuntimeError("Ollama returned a zero-length embedding.")
-        return vectors / norms
+        return vectors
