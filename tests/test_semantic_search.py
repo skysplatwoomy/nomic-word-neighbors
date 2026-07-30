@@ -330,3 +330,45 @@ def test_no_definition_query_uses_labeled_raw_word_fallback(tmp_path):
     assert results[0].word == "fruit"
     assert results[0].query_fallback is True
     assert results[0].query_sense_id is None
+
+
+def test_supplied_definition_replaces_raw_word_fallback(tmp_path):
+    catalog = _catalog(tmp_path)
+    definitions = np.asarray(
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.99, 0.01, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        dtype=np.float16,
+    )
+    words = ["query", "fruit", "technology", "undefined"]
+    word_vectors = np.asarray(
+        [
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+
+    results = nearest_semantic_words(
+        words=words,
+        word_embeddings=word_vectors,
+        raw_query_vector=np.asarray([0.0, 1.0, 0.0]),
+        vocabulary_size=4,
+        top_k=1,
+        query_word="undefined",
+        ranking_mode="definition",
+        catalog=catalog,
+        definition_vectors=definitions,
+        graph=_graph(definitions.astype(np.float32)),
+        supplied_query_vectors=np.asarray([[1.0, 0.0, 0.0]]),
+        supplied_query_sense_ids=np.asarray([-1]),
+    )
+
+    assert results[0].word == "fruit"
+    assert results[0].query_fallback is False
+    assert results[0].query_sense_id == -1

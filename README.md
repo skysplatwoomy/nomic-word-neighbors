@@ -197,6 +197,7 @@ Temporarily override the saved settings for one run:
 uv run similar-words apple --vocab 50k --top 15
 uv run similar-words banana --vocab 300k --top 50
 uv run similar-words bank --ranking definition --details
+uv run similar-words bank --ranking definition --short-details
 uv run similar-words run --ranking word --no-details
 uv run similar-words bank --balance-senses
 uv run similar-words bank --no-balance-senses
@@ -208,18 +209,20 @@ Ranking modes:
 - `definition`: dictionary-sense similarity only
 - `hybrid`: default; 80% definition similarity and 20% word similarity
 
-With details enabled, definition and hybrid results identify the query sense
-that produced each match and print the matched candidate definition below the
-result. Both are hidden when details are disabled. CLI flags override the saved
-preference for one invocation.
+The persistent definition-detail setting accepts `off`, `on`, or `short`.
+`on` identifies the full query sense inline and prints the matched candidate
+definition below the result. `short` first prints a numbered list of all query
+definitions, then uses compact references such as
+`[query sense: definition 2]` inline while retaining the candidate definition
+beneath each result. `off` hides both. The corresponding temporary flags are
+`--no-details`, `--details`, and `--short-details`.
 
 Sense balancing is enabled by default. It selects one result at a time from
 each query sense in dictionary order, while preserving exact-score order
 within each sense and returning each lemma family at most once. This prevents
 one obscure or generic meaning from consuming the entire result list. Turn it
 off in `/config`, or temporarily with `--no-balance-senses`, to restore a
-single global score order. Queries without dictionary senses use the raw-word
-fallback and are not affected by sense balancing.
+single global score order.
 
 Available vocabulary modes:
 
@@ -232,13 +235,22 @@ Available vocabulary modes:
 The ultra modes appear in `/config` immediately, but selecting one requires an
 index built to at least that size.
 
-The query does not need to appear in the vocabulary. An exact copy of the
-query is removed from its own results.
+The query does not need to appear in the vocabulary. In `definition` mode, a
+query without an indexed dictionary sense prompts for:
 
-If a query has no dictionary sense, definition search explicitly falls back to
-searching its raw word vector against definition vectors. The output labels
-this cross-format path as `raw-word fallback`; it is not presented as a
-dictionary sense.
+- required definition text;
+- optional part of speech;
+- optional comma-separated semantic labels.
+
+The supplied values are embedded with exactly the same definition prompt
+format as indexed senses and apply only to that query. Leave the definition
+blank to cancel and return to `word>` without searching. In non-interactive
+single-query mode, blank input exits successfully.
+
+Hybrid queries without a dictionary sense retain the explicit raw-word-vector
+fallback because hybrid mode already incorporates word embeddings. Sense
+balancing does not affect that fallback. An exact copy of every query is
+removed from its own results.
 
 ## Index and settings management
 
@@ -306,9 +318,9 @@ uv run similar-words example --ranking word
 
 ### Change temporary query settings
 
-Use `--vocab`, `--top`, `--ranking`, `--details`, `--no-details`,
-`--balance-senses`, and `--no-balance-senses`. These flags do not overwrite
-the values saved by `/config`:
+Use `--vocab`, `--top`, `--ranking`, `--details`, `--short-details`,
+`--no-details`, `--balance-senses`, and `--no-balance-senses`. These flags do
+not overwrite the values saved by `/config`:
 
 ```bash
 uv run similar-words example --vocab 100k --top 30
