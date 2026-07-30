@@ -1,5 +1,7 @@
-"""Local Nomic-powered word similarity search."""
+"""Local embedding-powered word similarity search."""
 
-from .config import MODEL_NAME
+from .embedding_profile import DEFAULT_MODEL_NAME
 
-__all__ = ["MODEL_NAME"]
+MODEL_NAME = DEFAULT_MODEL_NAME
+
+__all__ = ["DEFAULT_MODEL_NAME", "MODEL_NAME"]

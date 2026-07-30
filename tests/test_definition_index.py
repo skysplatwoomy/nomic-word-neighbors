@@ -7,6 +7,7 @@ from word_neighbors.definition_index import (
     build_definition_index,
     load_definition_index,
 )
+from word_neighbors.embedding_profile import EmbeddingProfile
 
 from .test_semantic import build_catalog_fixture
 
@@ -61,6 +62,56 @@ def test_definition_index_rejects_dimension_changes(tmp_path):
             embedder=ChangingDimensionsEmbedder(),
             batch_size=2,
         )
+
+
+def test_definition_index_uses_profile_without_headword_leakage(tmp_path):
+    words, catalog = build_catalog_fixture(tmp_path)
+    profile = EmbeddingProfile(
+        provider="ollama",
+        model="custom-embed:latest",
+        model_digest="sha256:model",
+        prompt_preset="custom",
+        index_template="document: {text}",
+        query_template="query: {text}",
+        requested_dimensions=3,
+        actual_dimensions=3,
+    )
+
+    class RecordingEmbedder(ThreeDimensionalEmbedder):
+        def __init__(self):
+            super().__init__()
+            self.prompts = []
+
+        def embed(self, texts):
+            self.prompts.extend(texts)
+            return super().embed(texts)
+
+    embedder = RecordingEmbedder()
+    index_dir = tmp_path / "model-index"
+    metadata = build_definition_index(
+        catalog=catalog,
+        embedder=embedder,
+        batch_size=2,
+        profile=profile,
+        index_data_dir=index_dir,
+    )
+
+    assert all(
+        prompt.startswith("document: part of speech:")
+        for prompt in embedder.prompts
+    )
+    assert all(
+        f"definition: {word}" not in prompt
+        for word in words
+        for prompt in embedder.prompts
+    )
+    assert metadata["embedding_profile"] == profile.to_metadata()
+    vectors, _, _ = load_definition_index(
+        catalog,
+        index_data_dir=index_dir,
+        expected_profile=profile,
+    )
+    assert vectors.shape[1] == profile.actual_dimensions
 
 
 def test_hnsw_mean_top_thirty_candidate_recall_is_at_least_95_percent():

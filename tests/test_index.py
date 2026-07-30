@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from word_neighbors.config import TASK_PREFIX
+from word_neighbors.embedding_profile import EmbeddingProfile
 from word_neighbors.index import (
     IndexPaths,
     build_index,
@@ -129,3 +130,68 @@ def test_completed_index_can_be_extended_without_reembedding_prefix(tmp_path):
     loaded_words, expanded_matrix, _ = load_index(paths)
     assert loaded_words == ["a", "b", "c", "d"]
     np.testing.assert_allclose(expanded_matrix[:2], original_matrix)
+
+
+def test_index_uses_and_persists_selected_embedding_profile(tmp_path):
+    words = ["alpha", "beta"]
+    paths = IndexPaths(tmp_path)
+    write_vocabulary(paths.vocabulary, words)
+    profile = EmbeddingProfile(
+        provider="ollama",
+        model="custom-embed:latest",
+        model_digest="sha256:model",
+        prompt_preset="custom",
+        index_template="document: {text}",
+        query_template="query: {text}",
+        requested_dimensions=2,
+        actual_dimensions=2,
+    )
+    embedder = RecordingEmbedder()
+
+    metadata = build_index(
+        paths=paths,
+        words=words,
+        embedder=embedder,
+        batch_size=2,
+        profile=profile,
+    )
+
+    assert embedder.texts == ["document: alpha", "document: beta"]
+    assert metadata["dimensions"] == 2
+    assert metadata["embedding_profile"] == profile.to_metadata()
+    _, _, loaded_metadata = load_index(
+        paths,
+        expected_profile=profile,
+    )
+    assert loaded_metadata == metadata
+
+
+def test_profile_dimensions_are_inferred_not_hardcoded(tmp_path):
+    words = ["alpha"]
+    paths = IndexPaths(tmp_path)
+    write_vocabulary(paths.vocabulary, words)
+    profile = EmbeddingProfile(
+        provider="ollama",
+        model="five-dimensional:latest",
+        model_digest="sha256:model",
+        prompt_preset="plain",
+        index_template="{text}",
+        query_template="{text}",
+        requested_dimensions=None,
+        actual_dimensions=5,
+    )
+
+    class FiveDimensionalEmbedder:
+        def embed(self, texts):
+            return np.ones((len(texts), 5), dtype=np.float32)
+
+    metadata = build_index(
+        paths=paths,
+        words=words,
+        embedder=FiveDimensionalEmbedder(),
+        batch_size=1,
+        profile=profile,
+    )
+
+    assert metadata["dimensions"] == 5
+    assert np.load(paths.embeddings, mmap_mode="r").shape == (1, 5)

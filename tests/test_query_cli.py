@@ -295,26 +295,43 @@ def test_interactive_blank_definition_returns_to_word_prompt(
             ranking_mode="definition",
         ),
     )
+    selected = SimpleNamespace(
+        index_id="test-index",
+        profile=query_cli.EmbeddingProfile(
+            provider="ollama",
+            model="test-model:latest",
+            model_digest="sha256:test",
+            prompt_preset="plain",
+            index_template="{text}",
+            query_template="{text}",
+            requested_dimensions=None,
+            actual_dimensions=2,
+        ),
+    )
+    catalog = SimpleNamespace(
+        sense_ids_for_word=lambda _: np.empty(0, dtype=np.int32)
+    )
     monkeypatch.setattr(
         query_cli,
-        "load_index",
-        lambda _: (
+        "resolve_index",
+        lambda *_: selected,
+    )
+    monkeypatch.setattr(query_cli, "discover_indexes", lambda _: [selected])
+    monkeypatch.setattr(
+        query_cli,
+        "load_runtime",
+        lambda *_: (
+            query_cli.IndexPaths(tmp_path),
             ["known"],
             np.asarray([[1.0, 0.0]]),
             {"word_count": 50_000},
+            catalog,
+            object(),
+            object(),
+            object(),
+            {"known": 0},
         ),
     )
-    monkeypatch.setattr(
-        query_cli,
-        "load_semantic_catalog",
-        lambda _: object(),
-    )
-    monkeypatch.setattr(
-        query_cli,
-        "load_definition_index",
-        lambda _: (object(), object(), {}),
-    )
-    monkeypatch.setattr(query_cli, "OllamaEmbedder", lambda *_, **__: object())
     monkeypatch.setattr(
         query_cli,
         "print_neighbors",
@@ -507,3 +524,112 @@ def test_supplied_definition_is_embedded_and_numbered(monkeypatch, capsys):
         "a device that folds time"
     ) in output
     assert "[query sense: definition 1]" in output
+
+
+def test_asymmetric_profile_reembeds_known_senses_with_query_template(
+    monkeypatch, capsys
+):
+    embedded_prompts = []
+    search_arguments = {}
+    profile = query_cli.EmbeddingProfile(
+        provider="ollama",
+        model="custom-embed:latest",
+        model_digest="sha256:model",
+        prompt_preset="custom",
+        index_template="document: {text}",
+        query_template="query: {text}",
+        requested_dimensions=None,
+        actual_dimensions=2,
+    )
+    sense = SenseRecord(
+        4,
+        2,
+        "noun",
+        ("food",),
+        "a crisp edible fruit",
+    )
+
+    class FakeEmbedder:
+        def embed(self, texts):
+            embedded_prompts.extend(texts)
+            return np.asarray(
+                [[1.0, 0.0], [0.0, 1.0]],
+                dtype=np.float32,
+            )
+
+    class FakeCatalog:
+        def sense_ids_for_word(self, word_id):
+            assert word_id == 0
+            return np.asarray([4], dtype=np.int32)
+
+        def read_senses(self, sense_ids):
+            assert set(sense_ids) == {4}
+            return {4: sense}
+
+    def fake_search(**kwargs):
+        search_arguments.update(kwargs)
+        return []
+
+    monkeypatch.setattr(query_cli, "nearest_semantic_words", fake_search)
+    print_neighbors(
+        word="apple",
+        vocabulary_size=1,
+        top_k=1,
+        words=["apple"],
+        embeddings=np.asarray([[1.0, 0.0]], dtype=np.float32),
+        embedder=FakeEmbedder(),
+        profile=profile,
+        ranking_mode="definition",
+        definition_details="off",
+        catalog=FakeCatalog(),
+        definition_vectors=object(),
+        definition_graph=object(),
+        word_id_by_value={"apple": 0},
+    )
+
+    assert embedded_prompts == [
+        "query: apple",
+        "query: part of speech: noun; labels: food; "
+        "definition: a crisp edible fruit",
+    ]
+    np.testing.assert_array_equal(
+        search_arguments["supplied_query_vectors"],
+        [[0.0, 1.0]],
+    )
+    np.testing.assert_array_equal(
+        search_arguments["supplied_query_sense_ids"],
+        [4],
+    )
+
+
+def test_runtime_rejects_changed_ollama_model_digest(
+    monkeypatch,
+    tmp_path,
+):
+    profile = query_cli.EmbeddingProfile(
+        provider="ollama",
+        model="example:latest",
+        model_digest="sha256:indexed",
+        prompt_preset="plain",
+        index_template="{text}",
+        query_template="{text}",
+        requested_dimensions=None,
+        actual_dimensions=2,
+    )
+    installed = query_cli.InstalledIndex(
+        index_id=profile.index_id,
+        data_dir=tmp_path,
+        profile=profile,
+        word_count=50_000,
+    )
+    monkeypatch.setattr(
+        query_cli,
+        "resolve_model",
+        lambda *_args, **_kwargs: (
+            "example:latest",
+            "sha256:changed",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="digest|no longer matches"):
+        query_cli.load_runtime(installed, None)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -12,6 +12,8 @@ from typing import Protocol
 import numpy as np
 
 from .config import INDEX_FORMAT_VERSION, MODEL_NAME, TASK_PREFIX
+from .embedding_batches import ordered_embedding_batches
+from .embedding_profile import EmbeddingProfile, legacy_nomic_profile
 from .vocabulary import file_sha256, read_vocabulary, write_vocabulary
 
 
@@ -73,12 +75,17 @@ def create_metadata(
     completed: int,
     vocabulary_sha256: str,
     status: str,
+    profile: EmbeddingProfile | None = None,
 ) -> dict[str, object]:
-    return {
+    metadata: dict[str, object] = {
         "format_version": INDEX_FORMAT_VERSION,
         "status": status,
-        "model": MODEL_NAME,
-        "task_prefix": TASK_PREFIX,
+        "model": profile.model if profile is not None else MODEL_NAME,
+        "task_prefix": (
+            profile.index_template
+            if profile is not None
+            else TASK_PREFIX + "{text}"
+        ),
         "dimensions": dimensions,
         "word_count": word_count,
         "completed": completed,
@@ -96,6 +103,9 @@ def create_metadata(
         "wordfreq_version": version("wordfreq"),
         "english_words_version": version("english-words"),
     }
+    if profile is not None:
+        metadata["embedding_profile"] = profile.to_metadata()
+    return metadata
 
 
 def _validate_progress(
@@ -103,15 +113,27 @@ def _validate_progress(
     *,
     word_count: int,
     vocabulary_sha256: str,
+    profile: EmbeddingProfile | None,
 ) -> tuple[int, int]:
+    supported_versions = (
+        {1, INDEX_FORMAT_VERSION}
+        if profile is None
+        else {INDEX_FORMAT_VERSION}
+    )
+    if progress.get("format_version") not in supported_versions:
+        raise RuntimeError(
+            "The partial index has an unsupported format. Rebuild with "
+            "--force."
+        )
     expected = {
-        "format_version": INDEX_FORMAT_VERSION,
-        "model": MODEL_NAME,
-        "task_prefix": TASK_PREFIX,
         "word_count": word_count,
         "vocabulary_sha256": vocabulary_sha256,
         "dtype": "float32",
     }
+    if profile is not None:
+        expected["embedding_profile"] = profile.to_metadata()
+    else:
+        expected["model"] = MODEL_NAME
     mismatches = [
         key for key, value in expected.items() if progress.get(key) != value
     ]
@@ -202,11 +224,18 @@ def build_index(
     embedder: Embedder,
     batch_size: int,
     progress_callback: Callable[[int, int, int, float], None] | None = None,
+    profile: EmbeddingProfile | None = None,
+    workers: int = 1,
+    checkpoint_every: int = 10_000,
 ) -> dict[str, object]:
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     if not words:
         raise ValueError("words must not be empty")
+    if workers <= 0:
+        raise ValueError("workers must be positive")
+    if checkpoint_every <= 0:
+        raise ValueError("checkpoint_every must be positive")
     active_vocabulary = (
         paths.partial_vocabulary
         if paths.partial_vocabulary.exists()
@@ -235,6 +264,7 @@ def build_index(
             progress,
             word_count=word_count,
             vocabulary_sha256=vocabulary_hash,
+            profile=profile,
         )
         matrix = np.lib.format.open_memmap(
             paths.partial_embeddings,
@@ -246,7 +276,7 @@ def build_index(
             raise RuntimeError(
                 "Completed index files are incomplete. Rebuild with --force."
             )
-        metadata = load_index_metadata(paths)
+        metadata = load_index_metadata(paths, expected_profile=profile)
         existing_count = int(metadata["word_count"])
         if existing_count == word_count:
             if paths.partial_vocabulary.exists():
@@ -285,59 +315,105 @@ def build_index(
             completed=completed,
             vocabulary_sha256=vocabulary_hash,
             status="building",
+            profile=profile,
         )
         atomic_write_json(paths.progress, progress)
 
     starting_completed = completed
     started = time.monotonic()
-    while completed < word_count:
-        end = min(completed + batch_size, word_count)
-        prompts = [TASK_PREFIX + word for word in words[completed:end]]
-        batch = np.asarray(embedder.embed(prompts), dtype=np.float32)
-        if batch.ndim != 2 or batch.shape[0] != end - completed:
-            raise RuntimeError(
-                f"Embedding backend returned {batch.shape} for "
-                f"{end - completed} inputs."
-            )
 
+    def prompt_batches() -> Iterable[list[str]]:
+        for start in range(completed, word_count, batch_size):
+            end = min(start + batch_size, word_count)
+            if profile is None:
+                yield [TASK_PREFIX + word for word in words[start:end]]
+            else:
+                yield [
+                    profile.format_index(word) for word in words[start:end]
+                ]
+
+    last_checkpoint = completed
+
+    def save_checkpoint() -> None:
+        nonlocal last_checkpoint
         if matrix is None:
-            dimensions = int(batch.shape[1])
-            if dimensions <= 0:
-                raise RuntimeError("Embedding backend returned zero dimensions.")
-            matrix = np.lib.format.open_memmap(
-                paths.partial_embeddings,
-                mode="w+",
-                dtype=np.float32,
-                shape=(word_count, dimensions),
-            )
-        elif batch.shape[1] != dimensions:
-            raise RuntimeError(
-                f"Embedding dimensions changed from {dimensions} to "
-                f"{batch.shape[1]}."
-            )
-
-        norms = np.linalg.norm(batch, axis=1, keepdims=True)
-        if np.any(norms == 0):
-            raise RuntimeError("Embedding backend returned a zero vector.")
-        matrix[completed:end] = batch / norms
+            return
         matrix.flush()
-        completed = end
-
-        progress = create_metadata(
-            word_count=word_count,
-            dimensions=dimensions,
-            completed=completed,
-            vocabulary_sha256=vocabulary_hash,
-            status="building",
+        atomic_write_json(
+            paths.progress,
+            create_metadata(
+                word_count=word_count,
+                dimensions=dimensions,
+                completed=completed,
+                vocabulary_sha256=vocabulary_hash,
+                status="building",
+                profile=profile,
+            ),
         )
-        atomic_write_json(paths.progress, progress)
-        if progress_callback:
-            progress_callback(
-                completed,
-                word_count,
-                starting_completed,
-                time.monotonic() - started,
-            )
+        last_checkpoint = completed
+
+    try:
+        embedded_batches = ordered_embedding_batches(
+            embedder,
+            prompt_batches(),
+            workers=workers,
+        )
+        for prompts, embedded in embedded_batches:
+            batch = np.asarray(embedded, dtype=np.float32)
+            end = completed + len(prompts)
+            if batch.ndim != 2 or batch.shape[0] != end - completed:
+                raise RuntimeError(
+                    f"Embedding backend returned {batch.shape} for "
+                    f"{end - completed} inputs."
+                )
+
+            if matrix is None:
+                dimensions = int(batch.shape[1])
+                if dimensions <= 0:
+                    raise RuntimeError(
+                        "Embedding backend returned zero dimensions."
+                    )
+                matrix = np.lib.format.open_memmap(
+                    paths.partial_embeddings,
+                    mode="w+",
+                    dtype=np.float32,
+                    shape=(word_count, dimensions),
+                )
+            elif batch.shape[1] != dimensions:
+                raise RuntimeError(
+                    f"Embedding dimensions changed from {dimensions} to "
+                    f"{batch.shape[1]}."
+                )
+            if (
+                profile is not None
+                and batch.shape[1] != profile.actual_dimensions
+            ):
+                raise RuntimeError(
+                    "Embedding backend dimensions do not match the selected "
+                    "profile."
+                )
+
+            norms = np.linalg.norm(batch, axis=1, keepdims=True)
+            if np.any(norms == 0):
+                raise RuntimeError("Embedding backend returned a zero vector.")
+            matrix[completed:end] = batch / norms
+            completed = end
+
+            if (
+                completed - last_checkpoint >= checkpoint_every
+                or completed == word_count
+            ):
+                save_checkpoint()
+            if progress_callback:
+                progress_callback(
+                    completed,
+                    word_count,
+                    starting_completed,
+                    time.monotonic() - started,
+                )
+    except BaseException:
+        save_checkpoint()
+        raise
 
     if matrix is None:
         raise RuntimeError("Index creation completed without an embedding matrix.")
@@ -350,6 +426,7 @@ def build_index(
         completed=word_count,
         vocabulary_sha256=vocabulary_hash,
         status="complete",
+        profile=profile,
     )
     os.replace(paths.partial_embeddings, paths.embeddings)
     if paths.partial_vocabulary.exists():
@@ -359,18 +436,21 @@ def build_index(
     return metadata
 
 
-def load_index_metadata(paths: IndexPaths) -> dict[str, object]:
+def load_index_metadata(
+    paths: IndexPaths,
+    *,
+    expected_profile: EmbeddingProfile | None = None,
+) -> dict[str, object]:
     if not paths.metadata.exists() or not paths.embeddings.exists():
         raise RuntimeError(
             f"No completed index found in {paths.data_dir}. "
             "Run build-word-index first."
         )
     metadata = read_json(paths.metadata)
+    if metadata.get("format_version") not in {1, INDEX_FORMAT_VERSION}:
+        raise RuntimeError("Index metadata has an unsupported format.")
     required = {
-        "format_version": INDEX_FORMAT_VERSION,
         "status": "complete",
-        "model": MODEL_NAME,
-        "task_prefix": TASK_PREFIX,
         "dtype": "float32",
     }
     mismatches = [
@@ -380,6 +460,16 @@ def load_index_metadata(paths: IndexPaths) -> dict[str, object]:
         raise RuntimeError(
             "Index metadata is incompatible in: " + ", ".join(mismatches)
         )
+    stored_profile = (
+        EmbeddingProfile.from_metadata(metadata["embedding_profile"])
+        if isinstance(metadata.get("embedding_profile"), dict)
+        else legacy_nomic_profile(int(metadata["dimensions"]))
+    )
+    if (
+        expected_profile is not None
+        and stored_profile.fingerprint != expected_profile.fingerprint
+    ):
+        raise RuntimeError("Index metadata is incompatible in: embedding_profile")
     if int(metadata["completed"]) != int(metadata["word_count"]):
         raise RuntimeError("Index metadata says the build is incomplete.")
     if file_sha256(paths.vocabulary) != metadata.get("vocabulary_sha256"):
@@ -387,8 +477,12 @@ def load_index_metadata(paths: IndexPaths) -> dict[str, object]:
     return metadata
 
 
-def load_index(paths: IndexPaths) -> tuple[list[str], np.memmap, dict[str, object]]:
-    metadata = load_index_metadata(paths)
+def load_index(
+    paths: IndexPaths,
+    *,
+    expected_profile: EmbeddingProfile | None = None,
+) -> tuple[list[str], np.memmap, dict[str, object]]:
+    metadata = load_index_metadata(paths, expected_profile=expected_profile)
     words = read_vocabulary(paths.vocabulary)
     matrix = np.load(paths.embeddings, mmap_mode="r")
     _validate_matrix_shape(

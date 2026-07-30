@@ -60,6 +60,14 @@ class SenseRecord:
             self.gloss,
         )
 
+    @property
+    def text(self) -> str:
+        return semantic_text(
+            self.part_of_speech,
+            self.labels,
+            self.gloss,
+        )
+
 
 @dataclass(frozen=True)
 class SemanticCatalog:
@@ -125,18 +133,22 @@ class SemanticCatalog:
                 )
         return records
 
-    def iter_prompts(self, start: int = 0) -> Iterable[str]:
+    def iter_texts(self, start: int = 0) -> Iterable[str]:
         path = self.data_dir / "definition_senses.jsonl"
         with path.open("rb") as source:
             if start:
                 source.seek(int(self.sense_line_offsets[start]))
             for line in source:
                 payload = json.loads(line)
-                yield semantic_prompt(
+                yield semantic_text(
                     str(payload["part_of_speech"]),
                     tuple(payload["labels"]),
                     str(payload["gloss"]),
                 )
+
+    def iter_prompts(self, start: int = 0) -> Iterable[str]:
+        for text in self.iter_texts(start=start):
+            yield "clustering: " + text
 
 
 def _slice_csr(
@@ -181,7 +193,7 @@ def semantic_labels(sense: dict[str, object]) -> tuple[str, ...]:
     return tuple(labels)
 
 
-def semantic_prompt(
+def semantic_text(
     part_of_speech: str,
     labels: tuple[str, ...],
     gloss: str,
@@ -190,7 +202,15 @@ def semantic_prompt(
     if labels:
         components.append("labels: " + ", ".join(labels))
     components.append("definition: " + normalize_text(gloss))
-    return "clustering: " + "; ".join(components)
+    return "; ".join(components)
+
+
+def semantic_prompt(
+    part_of_speech: str,
+    labels: tuple[str, ...],
+    gloss: str,
+) -> str:
+    return "clustering: " + semantic_text(part_of_speech, labels, gloss)
 
 
 def _relation_targets(sense: dict[str, object]) -> list[str]:

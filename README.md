@@ -1,17 +1,20 @@
-# Nomic word neighbors
+# Local word neighbors
 
-Find words with similar meanings using a completely local embedding model.
+Find words with similar meanings using an Ollama embedding model that runs
+completely locally. Nomic remains the zero-configuration default, but every
+index records its own model, model digest, dimensions, and prompt convention.
 This project:
 
-- runs `nomic-embed-text:v1.5` through [Ollama](https://ollama.com/);
+- supports arbitrary Ollama embedding models, including custom models;
 - builds a reusable index of up to 1,000,000 English words;
 - searches focused 50k, default 100k, broad 300k, `ultra` 500k, or
   `ultraultra` 1M vocabulary slices;
 - supports word-only, definition-only, and hybrid semantic ranking;
 - resolves inflections and ambiguous forms across lemma families, with
   optional sense-balanced results;
+- keeps separate, switchable indexes for different models and settings;
 - saves `/config` preferences between sessions;
-- performs no network requests after setup.
+- performs no network requests while querying a completed index.
 
 The default search returns the 30 closest words from the 100k vocabulary.
 
@@ -85,15 +88,21 @@ uv sync --frozen
 `uv sync --frozen` creates an isolated `.venv`, installs the locked
 dependencies, and downloads a suitable Python version if necessary.
 
-## 3. Download the embedding model
+## 3. Download an embedding model
 
-Make sure Ollama is running, then download the pinned model:
+Make sure Ollama is running, then download the default model:
 
 ```bash
 ollama pull nomic-embed-text:v1.5
 ```
 
 The model download is approximately 274 MB.
+
+You can use another Ollama embedding model instead. For example:
+
+```bash
+ollama pull mxbai-embed-large
+```
 
 ## 4. Build the word index
 
@@ -102,16 +111,19 @@ uv run build-word-index
 ```
 
 This builds the standard 300,000-word index and its definition index. Runtime
-depends on the CPU or GPU; expect it to take several minutes or longer. The
-builder:
+depends heavily on the model and whether Ollama uses a CPU or GPU. The builder
+always creates everything needed for word, definition, and hybrid ranking:
 
 1. embeds each vocabulary word;
 2. downloads and parses the Kaikki English Wiktionary extract;
 3. embeds dictionary senses without injecting their headword spelling;
 4. creates a local approximate-search graph for definition candidates.
 
-The exact word and definition vectors, search graph, metadata, and progress
-files are stored in `data/`.
+The original Nomic index keeps using the legacy `data/` layout rather than
+being migrated or duplicated. New model profiles are stored under
+`data/indexes/<model>-<fingerprint>/`. Vocabulary sources and definition
+catalogs are shared so they are not downloaded or parsed separately for every
+model.
 
 Progress is saved throughout the word-vector, definition-vector, and search
 graph stages. If the build is stopped, rerun the same command to resume:
@@ -121,6 +133,59 @@ uv run build-word-index
 ```
 
 Keep Ollama running until the build finishes.
+
+### Build with another model
+
+Pass any embedding model already installed in Ollama:
+
+```bash
+uv run build-word-index --model mxbai-embed-large
+```
+
+The default `auto` prompt preset recognizes model names containing `nomic`,
+`e5`, or `bge`. Unknown model names use the plain `{text}` format. You can
+choose a preset explicitly:
+
+```bash
+uv run build-word-index \
+  --model multilingual-e5-large \
+  --prompt-preset e5
+```
+
+Available presets:
+
+- `nomic`: `clustering: {text}` for both indexed text and queries
+- `e5`: `query: {text}` for both, making similarity symmetric
+- `bge`: plain `{text}` for both
+- `plain`: plain `{text}` for both
+- `custom`: user-supplied index and query templates
+
+For a model with its own asymmetric document/query instructions:
+
+```bash
+uv run build-word-index \
+  --model my-embedding-model \
+  --prompt-preset custom \
+  --index-template 'document: {text}' \
+  --query-template 'query: {text}'
+```
+
+Each custom template must contain exactly one literal `{text}` placeholder.
+Consult the model's documentation: a wrong prompt convention can produce a
+valid index with poor relevance.
+
+If the model supports Matryoshka or otherwise reduced embeddings, request a
+smaller dimension:
+
+```bash
+uv run build-word-index \
+  --model nomic-embed-text:v1.5 \
+  --dimensions 256
+```
+
+Native and reduced dimensions are separate profiles and can coexist. The
+builder probes the model, reads the actual returned dimension, and records it
+in metadata; storage code does not assume 768 dimensions.
 
 ### Optional ultra indexes
 
@@ -141,7 +206,8 @@ already calculated. They do not start over. Every build uses an approximately
 475 MB compressed English Wiktionary extract from Kaikki; the download and
 parsed cache are reused.
 
-Approximate final vector-matrix sizes:
+Approximate final vector-matrix sizes for the default 768-dimensional Nomic
+profile:
 
 - 300k: 900 MB
 - `ultra` 500k: 1.4 GiB
@@ -156,8 +222,41 @@ The smaller search modes remain slices of the same matrix, so their vectors
 are never duplicated.
 
 Definition vectors use the dimension returned by the configured embedding
-model. The current Nomic configuration returns 768 dimensions, but the index
-format does not assume that value.
+model. The default Nomic configuration currently returns 768 dimensions, but
+the index format does not assume that value.
+
+### Build speed and tuning
+
+The expensive part is model inference: a complete build embeds every word and
+every eligible dictionary sense. The builder now keeps Ollama requests
+streaming in deterministic order, writes vectors directly into memory-mapped
+matrices, checkpoints vectors every 10,000 entries, checkpoints the USearch
+graph every 250,000 entries, and prints a timing breakdown at the end.
+
+Safe defaults are `--batch-size 256` and `--workers 1`. On a GPU with spare
+memory, benchmark larger requests or two concurrent Ollama requests:
+
+```bash
+uv run build-word-index --batch-size 512 --workers 2
+```
+
+More workers are not automatically faster because Ollama may serialize work
+on one GPU, and a large model may run out of memory. Increase one setting at a
+time. Reduced dimensions greatly shrink vector matrices and usually speed up
+USearch graph construction, but may trade away some ranking quality and do
+not necessarily make model inference much faster.
+
+The checkpoint intervals can also be tuned:
+
+```bash
+uv run build-word-index \
+  --checkpoint-every 25000 \
+  --graph-checkpoint-every 500000
+```
+
+Larger intervals reduce disk synchronization overhead but increase how much
+work may need to be repeated after a hard crash. Keyboard interruption saves
+the most recently completed batch before exiting.
 
 ## Usage
 
@@ -170,26 +269,46 @@ uv run similar-words
 Enter any word containing the letters `a-z`:
 
 ```text
-Nomic word neighbors (100k vocabulary, top 30, hybrid ranking, sense balance on).
+Word neighbors using nomic-embed-text:v1.5 (100k vocabulary, top 30,
+hybrid ranking, sense balance on).
 Commands: /config, /quit, /exit
 word> apple
 ```
 
 Interactive commands:
 
-- `/config` changes the vocabulary mode, number of displayed words, ranking
-  mode, definition-detail preference, and sense-balancing preference.
+- `/config` switches the active embedding index and changes the vocabulary
+  mode, number of displayed words, ranking mode, definition-detail
+  preference, and sense-balancing preference.
 - `/quit` exits.
 - `/exit` is an alias for `/quit`.
 
-Choices made through `/config` are saved in `data/settings.json` and reused in
-later sessions.
+Choices made through `/config` are saved alongside the selected index and
+reused in later sessions. The selected index also becomes the default for
+future sessions.
 
 Run a single query without entering interactive mode:
 
 ```bash
 uv run similar-words apple
 ```
+
+List all completed indexes, including their exact profile identifiers:
+
+```bash
+uv run similar-words --list-indexes
+```
+
+Temporarily query a particular profile without changing the active one:
+
+```bash
+uv run similar-words apple --index mxbai-embed-large:latest
+uv run similar-words apple --index <profile-id>
+```
+
+A model name works when exactly one completed profile uses that name. Use the
+profile id when multiple dimensions, prompt configurations, or model digests
+exist for the same name.
 
 Temporarily override the saved settings for one run:
 
@@ -254,13 +373,27 @@ removed from its own results.
 
 ## Index and settings management
 
-To deliberately discard and rebuild the index:
+To deliberately discard and rebuild one exact model profile, repeat its build
+arguments with `--force`:
 
 ```bash
 uv run build-word-index --force
+uv run build-word-index \
+  --model mxbai-embed-large \
+  --prompt-preset plain \
+  --force
 ```
 
-Saved `/config` preferences are kept when the index is rebuilt.
+`--force` does not delete other model profiles or shared source downloads.
+Saved `/config` preferences are kept when an index is rebuilt. Building a
+larger vocabulary with the same exact profile extends its matrices and reuses
+the existing prefix.
+
+The resolved Ollama model digest is part of a profile. If a tag is updated,
+the next build creates a new profile instead of silently mixing vectors from
+two model revisions. Querying an old profile fails clearly if the installed
+tag no longer has its recorded digest; reinstall that revision or build the
+new one.
 
 To store the index and settings in a different location, pass the same
 directory to both commands:
@@ -269,6 +402,10 @@ directory to both commands:
 uv run build-word-index --data-dir /path/to/word-data
 uv run similar-words --data-dir /path/to/word-data
 ```
+
+The most recently completed build becomes active. A failed or interrupted new
+profile is not offered by `--list-indexes` and does not replace the current
+active profile.
 
 ## Troubleshooting
 
@@ -293,10 +430,21 @@ sudo systemctl status ollama
 ollama pull nomic-embed-text:v1.5
 ```
 
+For a custom index, pull the exact model shown by `--list-indexes` instead.
+
+### A model tag changed
+
+Indexes validate the installed model digest before querying. If an Ollama tag
+now points to different weights, rebuild with the same `--model` and prompt
+arguments. The old files remain available and the new digest gets its own
+profile directory.
+
 ### An interrupted index will not resume
 
-The builder validates the model, vocabulary, and partial matrix before
-resuming. If those files are incompatible and restarting is acceptable:
+The builder validates the model digest, prompts, dimensions, vocabulary, and
+partial matrix before resuming. Run the exact same model/profile arguments as
+the interrupted build. If those files are incompatible and restarting that
+profile is acceptable:
 
 ```bash
 uv run build-word-index --force
@@ -304,17 +452,19 @@ uv run build-word-index --force
 
 ### The definition index is missing
 
-Rerun the builder with the same word count as the completed word index:
+Rerun the builder with the same model/profile arguments and word count as the
+completed word index:
 
 ```bash
 uv run build-word-index --words 1000000
+uv run build-word-index \
+  --model mxbai-embed-large \
+  --prompt-preset plain \
+  --words 1000000
 ```
 
-Until it completes, the original index remains available with:
-
-```bash
-uv run similar-words example --ranking word
-```
+Until a new model profile is complete, the previously active profile remains
+selected.
 
 ### Change temporary query settings
 
