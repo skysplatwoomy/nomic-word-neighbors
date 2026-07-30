@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import textwrap
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -34,7 +33,7 @@ from .semantic import (
     load_semantic_catalog,
     normalize_text,
 )
-from .semantic_search import nearest_semantic_words, sense_excerpt
+from .semantic_search import nearest_semantic_words
 from .settings import (
     DEFINITION_DETAIL_MODES,
     RANKING_MODES,
@@ -465,9 +464,13 @@ def print_neighbors(
                     f"{definition_numbers[neighbor.query_sense_id]}"
                 )
             else:
-                query_label = sense_excerpt(
-                    sense_records[neighbor.query_sense_id]
+                query_sense = sense_records[neighbor.query_sense_id]
+                query_label = (
+                    f"{query_sense.label} · {query_sense.gloss}"
+                    if query_sense.label
+                    else query_sense.gloss
                 )
+            query_label = " ".join(query_label.split())
             line += f"  [query sense: {query_label}]"
         print(line)
         if (
@@ -475,15 +478,10 @@ def print_neighbors(
             and neighbor.candidate_sense_id is not None
         ):
             candidate = sense_records[neighbor.candidate_sense_id]
-            detail = f"candidate sense: {candidate.label} — {candidate.gloss}"
-            print(
-                textwrap.fill(
-                    detail,
-                    width=88,
-                    initial_indent="    ",
-                    subsequent_indent="    ",
-                )
+            detail = " ".join(
+                f"candidate sense: {candidate.label} — {candidate.gloss}".split()
             )
+            print(f"    {detail}")
     print()
 
 

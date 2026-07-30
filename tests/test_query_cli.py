@@ -260,6 +260,120 @@ def test_semantic_output_hides_all_sense_text_without_details(
     assert "candidate sense:" not in output
 
 
+def test_query_sense_is_kept_on_one_uncapped_result_line(monkeypatch, capsys):
+    class FakeEmbedder:
+        def embed(self, texts):
+            return [[1.0, 0.0]]
+
+    class FakeCatalog:
+        def read_senses(self, sense_ids):
+            return {
+                1: SenseRecord(
+                    1,
+                    0,
+                    "noun",
+                    ("a very long semantic label",),
+                    "a definition with embedded\nwhitespace that stays "
+                    "entirely visible beside the result word",
+                ),
+                2: SenseRecord(2, 1, "noun", (), "a candidate"),
+            }
+
+    monkeypatch.setattr(
+        query_cli,
+        "nearest_semantic_words",
+        lambda **_: [
+            SemanticNeighbor(
+                word="pear",
+                score=0.91,
+                family_id=1,
+                query_sense_id=1,
+                candidate_sense_id=2,
+                query_fallback=False,
+            )
+        ],
+    )
+
+    print_neighbors(
+        word="apple",
+        vocabulary_size=100_000,
+        top_k=1,
+        words=["pear"],
+        embeddings=None,
+        embedder=FakeEmbedder(),
+        ranking_mode="hybrid",
+        definition_details="on",
+        catalog=FakeCatalog(),
+        definition_vectors=object(),
+        definition_graph=object(),
+    )
+
+    result_line = next(
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if "[query sense:" in line
+    )
+    assert len(result_line) > 88
+    assert "embedded" in result_line
+    assert "\n" not in result_line
+    assert result_line.endswith("result word]")
+
+
+def test_candidate_sense_is_full_and_kept_on_one_line(monkeypatch, capsys):
+    class FakeEmbedder:
+        def embed(self, texts):
+            return [[1.0, 0.0]]
+
+    candidate_gloss = (
+        "a deliberately long candidate definition with embedded\n"
+        "whitespace that must remain visible on the same output line"
+    )
+
+    class FakeCatalog:
+        def read_senses(self, sense_ids):
+            return {
+                1: SenseRecord(1, 0, "noun", (), "a query definition"),
+                2: SenseRecord(2, 1, "noun", ("technical",), candidate_gloss),
+            }
+
+    monkeypatch.setattr(
+        query_cli,
+        "nearest_semantic_words",
+        lambda **_: [
+            SemanticNeighbor(
+                word="result",
+                score=0.91,
+                family_id=1,
+                query_sense_id=1,
+                candidate_sense_id=2,
+                query_fallback=False,
+            )
+        ],
+    )
+
+    print_neighbors(
+        word="query",
+        vocabulary_size=100_000,
+        top_k=1,
+        words=["result"],
+        embeddings=None,
+        embedder=FakeEmbedder(),
+        ranking_mode="hybrid",
+        definition_details="on",
+        catalog=FakeCatalog(),
+        definition_vectors=object(),
+        definition_graph=object(),
+    )
+
+    candidate_line = next(
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.lstrip().startswith("candidate sense:")
+    )
+    assert "embedded whitespace" in candidate_line
+    assert candidate_line.endswith("same output line")
+
+
 def test_prompt_for_query_definition_cancels_on_blank():
     answers = iter([""])
     output: list[str] = []
